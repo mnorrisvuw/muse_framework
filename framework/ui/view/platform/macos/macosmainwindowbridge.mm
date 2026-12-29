@@ -37,6 +37,43 @@ static NSWindow* nsWindowForQWindow(QWindow* qWindow)
     return nsWindow;
 }
 
+// Restore the system's double-click behaviour for the transparent title bar.
+static NSEvent* handleTitleBarDoubleClick(NSWindow* window, NSEvent* event, NSRect& frameBeforeFill)
+{
+    if (event.window != window || event.clickCount != 2 || !window.titlebarAppearsTransparent
+        || event.locationInWindow.y < NSMaxY(window.contentLayoutRect)
+        || (window.styleMask & NSWindowStyleMaskFullScreen)) {
+        return event;
+    }
+
+    NSView* hit = [window.contentView.superview hitTest:event.locationInWindow];
+    for (NSView* view = hit; view; view = view.superview) {
+        if ([view isKindOfClass:[NSControl class]]) {
+            return event;
+        }
+    }
+
+    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+    NSString* action = [defaults stringForKey:@"AppleActionOnDoubleClick"];
+    if ([action isEqualToString:@"Fill"] && window.screen) {
+        NSRect available = window.screen.visibleFrame;
+        if (!NSEqualRects(window.frame, available)) {
+            frameBeforeFill = window.frame;
+            [window setFrame:available display:YES animate:YES];
+        } else if (!NSIsEmptyRect(frameBeforeFill)) {
+            [window setFrame:frameBeforeFill display:YES animate:YES];
+            frameBeforeFill = NSZeroRect;
+        } else {
+            [window performZoom:nil];
+        }
+    } else if ([action isEqualToString:@"Minimize"] || (!action && [defaults boolForKey:@"AppleMiniaturizeOnDoubleClick"])) {
+        [window performMiniaturize:nil];
+    } else if (!action || [action isEqualToString:@"Maximize"] || [action isEqualToString:@"Zoom"]) {
+        [window performZoom:nil];
+    }
+    return nil;
+}
+
 MacOSMainWindowBridge::MacOSMainWindowBridge(QObject* parent)
     : MainWindowBridge(parent)
 {
@@ -47,6 +84,16 @@ void MacOSMainWindowBridge::init()
     MainWindowBridge::init();
 
     uiConfiguration()->applyPlatformStyle(m_window);
+
+    NSWindow* window = nsWindowForQWindow(m_window);
+    __block NSRect frameBeforeFill = NSZeroRect;
+    id monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown
+                  handler:^NSEvent*(NSEvent* event) {
+                      return handleTitleBarDoubleClick(window, event, frameBeforeFill);
+                  }];
+    connect(this, &QObject::destroyed, [monitor]() {
+        [NSEvent removeMonitor:monitor];
+    });
 
     uiConfiguration()->currentThemeChanged().onNotify(this, [this]() {
         uiConfiguration()->applyPlatformStyle(m_window);
